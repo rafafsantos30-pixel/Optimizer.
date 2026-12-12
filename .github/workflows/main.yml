@@ -1,0 +1,226 @@
+
+name: Build REDLINE for Windows
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+    paths:
+      - 'optimax-game-center-windows-project*.zip'
+      - '.github/workflows/main.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Baixar arquivos
+        uses: actions/checkout@v4
+
+      - name: Configurar Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Localizar projeto dentro do ZIP
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+
+          $root = $env:GITHUB_WORKSPACE
+
+          $zipFiles = @(Get-ChildItem -LiteralPath $root -File -Filter 'optimax-game-center-windows-project*.zip')
+
+          Write-Host "ZIPs encontrados: $($zipFiles.Count)"
+          $zipFiles | ForEach-Object { Write-Host " - $($_.Name)" }
+
+          if ($zipFiles.Count -eq 0) {
+            Get-ChildItem -LiteralPath $root -Force | ForEach-Object {
+              Write-Host $_.Name
+            }
+            throw 'Nenhum ZIP REDLINE encontrado na raiz.'
+          }
+
+          $validProjects = @()
+
+          foreach ($zipFile in $zipFiles) {
+            $archive = $null
+
+            try {
+              $archive = [System.IO.Compression.ZipFile]::OpenRead($zipFile.FullName)
+
+              foreach ($entry in $archive.Entries) {
+                if ($entry.FullName -notmatch '(^|/)package\.json$') {
+                  continue
+                }
+
+                $reader = $null
+
+                try {
+                  $reader = [System.IO.StreamReader]::new($entry.Open())
+                  $manifest = $reader.ReadToEnd() | ConvertFrom-Json -ErrorAction Stop
+
+                  if (
+                    $manifest.name -eq 'redline-performance' -and
+                    $manifest.main -eq 'electron/main.cjs' -and
+                    $manifest.scripts.'dist:win'
+                  ) {
+                    $versionObject = [version]'0.0.0'
+                    try {
+                      $versionObject = [version]$manifest.version
+                    } catch {}
+
+                    $suffixNumber = 0
+
+                    if ($zipFile.BaseName -match '\((\d+)\)$') {
+                      $suffixNumber = [int]$Matches[1]
+                    }
+
+                    $validProjects += [PSCustomObject]@{
+                      Zip = $zipFile
+                      PackageEntry = $entry.FullName
+                      Version = [string]$manifest.version
+                      VersionObject = $versionObject
+                      SuffixNumber = $suffixNumber
+                      Modified = $zipFile.LastWriteTimeUtc
+                    }
+
+                    Write-Host "REDLINE encontrado: $($manifest.version)"
+                    break
+                  }
+                }
+                catch {
+                  Write-Host "Manifesto ignorado: $($entry.FullName)"
+                }
+                finally {
+                  if ($reader) {
+                    $reader.Dispose()
+                  }
+                }
+              }
+            }
+            catch {
+              Write-Host "ZIP ignorado: $($zipFile.Name)"
+            }
+            finally {
+              if ($archive) {
+                $archive.Dispose()
+              }
+            }
+          }
+
+          if ($validProjects.Count -eq 0) {
+            throw 'Nenhum ZIP contem um projeto REDLINE valido.'
+          }
+
+          $selected = $validProjects |
+            Sort-Object -Property `
+              @{ Expression = { $_.VersionObject }; Descending = $true }, `
+              @{ Expression = { $_.Modified }; Descending = $true }, `
+              @{ Expression = { $_.SuffixNumber }; Descending = $true } |
+            Select-Object -First 1
+
+          Write-Host "ZIP selecionado: $($selected.Zip.Name)"
+          Write-Host "Versao selecionada: $($selected.Version)"
+
+          $destination = Join-Path $root 'build-src'
+
+          if (Test-Path -LiteralPath $destination) {
+            Remove-Item -LiteralPath $destination -Recurse -Force
+          }
+
+          Expand-Archive -LiteralPath $selected.Zip.FullName -DestinationPath $destination -Force
+
+          $relativePackage = $selected.PackageEntry.Replace('/', '\')
+          $packagePath = Join-Path $destination $relativePackage
+
+          if (!(Test-Path -LiteralPath $packagePath -PathType Leaf)) {
+            throw "package.json nao encontrado apos extrair: $packagePath"
+          }
+
+          $projectDir = Split-Path -Parent $packagePath
+
+          Add-Content -LiteralPath $env:GITHUB_ENV -Value "REDLINE_PROJECT_DIR=$projectDir"
+
+          Write-Host "Projeto validado: $projectDir"
+
+      - name: Instalar dependencias
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Push-Location $env:REDLINE_PROJECT_DIR
+
+          try {
+            npm install --no-audit --no-fund
+
+            if ($LASTEXITCODE -ne 0) {
+              throw 'npm install falhou.'
+            }
+          }
+          finally {
+            Pop-Location
+          }
+
+      - name: Verificar Framer Motion
+        shell: pwsh
+        run: |
+          Push-Location $env:REDLINE_PROJECT_DIR
+
+          try {
+            npm ls framer-motion motion-dom motion-utils
+
+            if ($LASTEXITCODE -ne 0) {
+              throw 'Dependencias do Framer Motion inconsistentes.'
+            }
+          }
+          finally {
+            Pop-Location
+          }
+
+      - name: Executar testes e compilar
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Push-Location $env:REDLINE_PROJECT_DIR
+
+          try {
+            npm run dist:win
+
+            if ($LASTEXITCODE -ne 0) {
+              throw 'Testes ou compilacao do REDLINE falharam.'
+            }
+          }
+          finally {
+            Pop-Location
+          }
+
+      - name: Conferir executavel
+        shell: pwsh
+        run: |
+          $releaseDir = Join-Path $env:REDLINE_PROJECT_DIR 'release'
+
+          $executables = @(
+            Get-ChildItem -LiteralPath $releaseDir -Filter '*.exe' -File -ErrorAction SilentlyContinue
+          )
+
+          if ($executables.Count -eq 0) {
+            throw 'Nenhum EXE foi gerado.'
+          }
+
+          $executables | ForEach-Object {
+            Write-Host "Gerado: $($_.Name)"
+          }
+
+      - name: Disponibilizar REDLINE
+        uses: actions/upload-artifact@v4
+        with:
+          name: REDLINE-Performance-Windows
+          path: build-src/**/release/*.exe
+          if-no-files-found: error
+          retention-days: 14
